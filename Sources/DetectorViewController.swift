@@ -11,6 +11,11 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
     private let statusLabel = UILabel()
     private let sensLabel = UILabel()
     private let sizeLabel = UILabel()
+    private let minLabel = UILabel()
+    private let floorLabel = UILabel()
+    private let polarity = UISegmentedControl(items: ["Dark only", "Both", "Light only"])
+    private var floorFraction: CGFloat = 0.75     // only the bottom part of the screen counts
+    private let defaults = UserDefaults.standard
 
     private let detector = DebrisDetector()
     private let tracker = SpeckTracker()
@@ -74,15 +79,23 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
 
-        let sens = makeSlider(min: 0, max: 1, value: 0.70, action: #selector(sensChanged(_:)))
-        let size = makeSlider(min: 8, max: 60, value: 28, action: #selector(sizeChanged(_:)))
-        for l in [sensLabel, sizeLabel] {
+        let sens = makeSlider(min: 0, max: 1, value: saved("sens", 0.55), action: #selector(sensChanged(_:)))
+        let size = makeSlider(min: 8, max: 60, value: saved("max", 24), action: #selector(sizeChanged(_:)))
+        let minS = makeSlider(min: 2, max: 30, value: saved("min", 5), action: #selector(minChanged(_:)))
+        let floor = makeSlider(min: 0.3, max: 1, value: saved("floor", 0.75), action: #selector(floorChanged(_:)))
+        for l in [sensLabel, sizeLabel, minLabel, floorLabel] {
             l.textColor = .white
             l.font = .systemFont(ofSize: 13, weight: .semibold)
-            l.widthAnchor.constraint(equalToConstant: 118).isActive = true
+            l.widthAnchor.constraint(equalToConstant: 132).isActive = true
         }
         sensChanged(sens)
         sizeChanged(size)
+        minChanged(minS)
+        floorChanged(floor)
+
+        polarity.selectedSegmentIndex = Int(saved("pol", 1))
+        polarity.addTarget(self, action: #selector(polarityChanged(_:)), for: .valueChanged)
+        polarityChanged(polarity)
 
         let torch = UIButton(type: .system)
         torch.setTitle("Torch", for: .normal)
@@ -94,7 +107,8 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         dimText.textColor = .white
         dimText.font = .systemFont(ofSize: 13, weight: .semibold)
         let dimSwitch = UISwitch()
-        dimSwitch.isOn = true
+        dimSwitch.isOn = saved("dim", 1) > 0.5
+        dimView.isHidden = !dimSwitch.isOn
         dimSwitch.onTintColor = neon
         dimSwitch.addTarget(self, action: #selector(dimChanged(_:)), for: .valueChanged)
 
@@ -102,9 +116,12 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         buttons.spacing = 8
         buttons.alignment = .center
 
-        let rowA = UIStackView(arrangedSubviews: [sensLabel, sens])
-        let rowB = UIStackView(arrangedSubviews: [sizeLabel, size])
-        let stack = UIStackView(arrangedSubviews: [rowA, rowB, buttons])
+        let rows = [(sensLabel, sens), (sizeLabel, size), (minLabel, minS), (floorLabel, floor)]
+            .map { UIStackView(arrangedSubviews: [$0.0, $0.1]) }
+        var items: [UIView] = rows
+        items.append(polarity)
+        items.append(buttons)
+        let stack = UIStackView(arrangedSubviews: items)
         stack.axis = .vertical
         stack.spacing = 6
         stack.layoutMargins = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
@@ -146,17 +163,43 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         // right = more sensitive = smaller brightness difference needed
         settings.threshold = Int((50 - 42 * s.value).rounded())
         sensLabel.text = "Sensitivity (\(settings.threshold))"
+        defaults.set(s.value, forKey: "sens")
         tracker.reset()
     }
 
     @objc private func sizeChanged(_ s: UISlider) {
         settings.maxSize = Int(s.value.rounded())
         sizeLabel.text = "Max size (\(settings.maxSize)px)"
+        defaults.set(s.value, forKey: "max")
         tracker.reset()
+    }
+
+    @objc private func minChanged(_ s: UISlider) {
+        settings.minArea = Int(s.value.rounded())
+        minLabel.text = "Min size (\(settings.minArea)px²)"
+        defaults.set(s.value, forKey: "min")
+        tracker.reset()
+    }
+
+    @objc private func floorChanged(_ s: UISlider) {
+        floorFraction = CGFloat(s.value)
+        floorLabel.text = "Floor area (\(Int(s.value * 100))%)"
+        defaults.set(s.value, forKey: "floor")
+    }
+
+    @objc private func polarityChanged(_ s: UISegmentedControl) {
+        settings.polarity = s.selectedSegmentIndex - 1     // 0 dark -> -1, 1 both -> 0, 2 light -> 1
+        defaults.set(s.selectedSegmentIndex, forKey: "pol")
+        tracker.reset()
+    }
+
+    private func saved(_ key: String, _ fallback: Float) -> Float {
+        defaults.object(forKey: key) != nil ? defaults.float(forKey: key) : fallback
     }
 
     @objc private func dimChanged(_ s: UISwitch) {
         dimView.isHidden = !s.isOn
+        defaults.set(s.isOn ? 1 : 0, forKey: "dim")
     }
 
     @objc private func toggleTorch() {
@@ -215,10 +258,13 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
     // MARK: drawing
     private func show(_ dets: [Detection], _ res: DetectionResult, _ t: CGAffineTransform, _ size: CGSize, _ hot: Bool) {
         let path = UIBezierPath()
+        var shown = 0
         for d in dets {
             let p1 = d.center.applying(t)
             let p2 = CGPoint(x: d.center.x + d.radius, y: d.center.y).applying(t)
             let c = CGPoint(x: p1.x * size.width, y: p1.y * size.height)
+            if c.y < size.height * (1 - floorFraction) { continue }   // above the floor area: ignore
+            shown += 1
             let e = CGPoint(x: p2.x * size.width, y: p2.y * size.height)
             let r = max(16, hypot(e.x - c.x, e.y - c.y) * 1.8 + 10)
             path.append(UIBezierPath(arcCenter: c, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: true))
@@ -234,7 +280,7 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
             frames = 0
             fpsStamp = Date()
         }
-        var text = " specks \(dets.count)  ·  \(fps) fps  ·  \(Int(res.milliseconds)) ms "
+        var text = " specks \(shown)  ·  blobs \(res.blobs) (\(res.rejectedBusy) too busy)  ·  \(fps) fps "
         if res.tooNoisy { text += "\n too much texture: lower Sensitivity " }
         else if hot { text += "\n phone is hot: slowed down " }
         statusLabel.text = text
