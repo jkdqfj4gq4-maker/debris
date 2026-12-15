@@ -14,22 +14,27 @@ struct Detection {
 struct DetectorSettings {
     var threshold: Int = 20  // how different from the floor (0-255 brightness) a pixel must be
     var maxSize: Int = 28    // biggest speck, in working pixels (half the camera resolution)
-    var minArea: Int = 3     // ignore single-pixel sensor noise
+    var minArea: Int = 4     // smallest blob (in working pixels) that counts
+    var polarity: Int = 0    // -1 = only darker than the floor, 0 = both, 1 = only lighter
 }
 
 struct DetectionResult {
     var detections: [Detection] = []
     var tooNoisy = false
     var milliseconds = 0.0
+    var blobs = 0            // blobs of the right size
+    var rejectedBusy = 0     // ...thrown out because the floor around them was also busy
 }
 
 /// Finds small spots that differ from the local floor: brightness (Y plane) at half resolution,
 /// minus a box-blurred copy, thresholded, then grouped into blobs. CPU + Accelerate only.
 final class DebrisDetector {
     private var small: [UInt8] = []
+    private var smooth: [UInt8] = []
     private var blurred: [UInt8] = []
     private var mask: [UInt8] = []
     private var stack: [Int] = []
+    var busyLimit = 0.10   // max share of the ring around a speck that may also be flagged
 
     func detect(_ pb: CVPixelBuffer, settings s: DetectorSettings) -> DetectionResult {
         let t0 = DispatchTime.now().uptimeNanoseconds
@@ -47,6 +52,7 @@ final class DebrisDetector {
         guard n > 0 else { return result }
         if small.count != n {
             small = [UInt8](repeating: 0, count: n)
+            smooth = [UInt8](repeating: 0, count: n)
             blurred = [UInt8](repeating: 0, count: n)
             mask = [UInt8](repeating: 0, count: n)
         }
@@ -58,18 +64,21 @@ final class DebrisDetector {
                                 height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcRow)
         var ok = true
         small.withUnsafeMutableBytes { sp in
-            blurred.withUnsafeMutableBytes { bp in
-                var a = vImage_Buffer(data: sp.baseAddress, height: vImagePixelCount(h),
-                                      width: vImagePixelCount(w), rowBytes: w)
-                var b = vImage_Buffer(data: bp.baseAddress, height: vImagePixelCount(h),
-                                      width: vImagePixelCount(w), rowBytes: w)
-                if vImageScale_Planar8(&src, &a, nil, vImage_Flags(kvImageNoFlags)) != vImage_Error(kvImageNoError) {
-                    ok = false
-                    return
-                }
-                if vImageBoxConvolve_Planar8(&a, &b, nil, 0, 0, UInt32(kernel), UInt32(kernel), 0,
-                                             vImage_Flags(kvImageEdgeExtend)) != vImage_Error(kvImageNoError) {
-                    ok = false
+            smooth.withUnsafeMutableBytes { tp in
+                blurred.withUnsafeMutableBytes { bp in
+                    var a = vImage_Buffer(data: sp.baseAddress, height: vImagePixelCount(h),
+                                          width: vImagePixelCount(w), rowBytes: w)
+                    var t = vImage_Buffer(data: tp.baseAddress, height: vImagePixelCount(h),
+                                          width: vImagePixelCount(w), rowBytes: w)
+                    var b = vImage_Buffer(data: bp.baseAddress, height: vImagePixelCount(h),
+                                          width: vImagePixelCount(w), rowBytes: w)
+                    let none = vImage_Error(kvImageNoError)
+                    if vImageScale_Planar8(&src, &a, nil, vImage_Flags(kvImageNoFlags)) != none { ok = false; return }
+                    // 3x3 blur takes out single-pixel camera noise
+                    if vImageBoxConvolve_Planar8(&a, &t, nil, 0, 0, 3, 3, 0, vImage_Flags(kvImageEdgeExtend)) != none { ok = false; return }
+                    // big blur = what the floor "should" look like here
+                    if vImageBoxConvolve_Planar8(&a, &b, nil, 0, 0, UInt32(kernel), UInt32(kernel), 0,
+                                                 vImage_Flags(kvImageEdgeExtend)) != none { ok = false }
                 }
             }
         }
@@ -81,12 +90,18 @@ final class DebrisDetector {
         var flagged = 0
         var found: [Detection] = []
 
-        small.withUnsafeBufferPointer { sp in
+        smooth.withUnsafeBufferPointer { sp in
             blurred.withUnsafeBufferPointer { bp in
                 mask.withUnsafeMutableBufferPointer { mp in
                     for i in 0..<n {
                         let d = Int(sp[i]) - Int(bp[i])
-                        if d > t || d < -t { mp[i] = 1; flagged += 1 } else { mp[i] = 0 }
+                        let hit: Bool
+                        switch s.polarity {
+                        case -1: hit = d < -t
+                        case 1: hit = d > t
+                        default: hit = d > t || d < -t
+                        }
+                        if hit { mp[i] = 1; flagged += 1 } else { mp[i] = 0 }
                     }
                     if flagged > n / 12 { return }   // way too much: carpet pattern or lighting change
 
@@ -98,10 +113,13 @@ final class DebrisDetector {
                         }
                     }
 
-                    for y in margin..<(h - margin) {
+                    var comps = 0
+                    scan: for y in margin..<(h - margin) {
                         for x in margin..<(w - margin) {
                             let start = y * w + x
                             if mp[start] != 1 { continue }
+                            comps += 1
+                            if comps > 1500 { break scan }
                             stack.removeAll(keepingCapacity: true)
                             stack.append(start)
                             mp[start] = 2
@@ -128,11 +146,27 @@ final class DebrisDetector {
                             }
                             let bw = maxX - minX + 1, bh = maxY - minY + 1
                             if area >= s.minArea && max(bw, bh) <= s.maxSize {
-                                found.append(Detection(
-                                    center: CGPoint(x: (CGFloat(minX) + CGFloat(bw) / 2) / CGFloat(w),
-                                                    y: (CGFloat(minY) + CGFloat(bh) / 2) / CGFloat(h)),
-                                    radius: CGFloat(max(bw, bh)) / 2 / CGFloat(w),
-                                    strength: Float(sum) / Float(area)))
+                                result.blobs += 1
+                                // a real speck sits on quiet floor: look at the ring around it
+                                let pad = max(5, max(bw, bh))
+                                let x0 = max(0, minX - pad), x1 = min(w - 1, maxX + pad)
+                                let y0 = max(0, minY - pad), y1 = min(h - 1, maxY + pad)
+                                var near = 0
+                                for yy in y0...y1 {
+                                    let row = yy * w
+                                    for xx in x0...x1 where mp[row + xx] != 0 { near += 1 }
+                                }
+                                near -= area
+                                let rectArea = (x1 - x0 + 1) * (y1 - y0 + 1)
+                                if Double(near) / Double(rectArea) > busyLimit {
+                                    result.rejectedBusy += 1
+                                } else {
+                                    found.append(Detection(
+                                        center: CGPoint(x: (CGFloat(minX) + CGFloat(bw) / 2) / CGFloat(w),
+                                                        y: (CGFloat(minY) + CGFloat(bh) / 2) / CGFloat(h)),
+                                        radius: CGFloat(max(bw, bh)) / 2 / CGFloat(w),
+                                        strength: Float(sum) / Float(area)))
+                                }
                             }
                         }
                     }
@@ -152,7 +186,7 @@ final class SpeckTracker {
     private struct Track { var det: Detection; var hits: Int; var misses: Int }
     private var tracks: [Track] = []
     var matchDistance: CGFloat = 0.015   // fraction of image width
-    var confirmHits = 3
+    var confirmHits = 4
 
     func update(_ dets: [Detection], aspect: CGFloat) -> [Detection] {
         var used = Set<Int>()
