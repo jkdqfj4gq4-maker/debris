@@ -10,7 +10,11 @@ Using it
 - Sensitivity: slide right to catch fainter specks, left if carpet/wood grain lights up.
 - Max size: biggest blob (in px) still counted as a speck.
 - Dim floor darkens the camera feed so the neon pops. Torch adds light in dark rooms.
-- A speck must show up in 3 frames in a row before it gets a ring (kills flicker).
+- Dark only / Light only: crumbs are usually the opposite brightness of the floor, so picking one halves the false hits.
+- Min size raises the smallest blob counted. Floor area ignores the top of the screen (walls, furniture).
+- The status line shows blobs found and how many were thrown out as 'too busy' (texture, not a lone speck).
+- Settings are remembered between launches.
+- A speck must show up in 4 frames in a row before it gets a ring (kills flicker).
 
 Stage 2 (not built yet): anchor specks in 3D with ARKit raycasts, edge arrows for off-screen
 specks, and a "missed spot" haptic alert.
