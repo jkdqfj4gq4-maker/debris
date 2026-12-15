@@ -1,0 +1,60 @@
+name: build-ipa
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["Sources/**", "project.yml", ".github/workflows/build-ipa.yml"]
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      # Optional: set these repo secrets (same ones your other workflows use) to also push the IPA to R2.
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project DebrisHighlighter.xcodeproj \
+            -scheme DebrisHighlighter \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DebrisHighlighter.xcarchive \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          APP=$(find build/DebrisHighlighter.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -1)
+          echo "app: $APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry DebrisHighlighter.ipa Payload
+          ls -lh DebrisHighlighter.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DebrisHighlighter-ipa
+          path: DebrisHighlighter.ipa
+
+      - name: Upload to R2 (only if secrets are set)
+        if: ${{ env.R2_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          aws s3 cp DebrisHighlighter.ipa "s3://$R2_BUCKET/debris/DebrisHighlighter.ipa" \
+            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
