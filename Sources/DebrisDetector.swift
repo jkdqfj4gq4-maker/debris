@@ -16,6 +16,7 @@ struct DetectorSettings {
     var maxSize: Int = 28    // biggest speck, in working pixels (half the camera resolution)
     var minArea: Int = 4     // smallest blob (in working pixels) that counts
     var polarity: Int = 0    // -1 = only darker than the floor, 0 = both, 1 = only lighter
+    var exclude: CGRect? = nil   // normalized camera-image area to ignore completely (the vacuum)
 }
 
 struct DetectionResult {
@@ -24,6 +25,7 @@ struct DetectionResult {
     var milliseconds = 0.0
     var blobs = 0            // blobs of the right size
     var rejectedBusy = 0     // ...thrown out because the floor around them was also busy
+    var rejectedCrowded = 0  // ...thrown out because tons of other blobs were right next to them
 }
 
 /// Finds small spots that differ from the local floor: brightness (Y plane) at half resolution,
@@ -34,6 +36,8 @@ final class DebrisDetector {
     private var blurred: [UInt8] = []
     private var mask: [UInt8] = []
     private var stack: [Int] = []
+    var crowdRadius = 60.0   // working pixels
+    var crowdLimit = 6       // more neighbors than this = texture or an object, not trash
     var busyLimit = 0.10   // max share of the ring around a speck that may also be flagged
 
     func detect(_ pb: CVPixelBuffer, settings s: DetectorSettings) -> DetectionResult {
@@ -102,6 +106,18 @@ final class DebrisDetector {
                         default: hit = d > t || d < -t
                         }
                         if hit { mp[i] = 1; flagged += 1 } else { mp[i] = 0 }
+                    }
+                    if let ex = s.exclude {          // the masked-out area (vacuum) never counts
+                        let ex0 = max(0, Int(ex.minX * CGFloat(w))), ex1 = min(w - 1, Int(ex.maxX * CGFloat(w)))
+                        let ey0 = max(0, Int(ex.minY * CGFloat(h))), ey1 = min(h - 1, Int(ex.maxY * CGFloat(h)))
+                        if ex0 <= ex1 && ey0 <= ey1 {
+                            for yy in ey0...ey1 {
+                                for xx in ex0...ex1 where mp[yy * w + xx] != 0 {
+                                    mp[yy * w + xx] = 0
+                                    flagged -= 1
+                                }
+                            }
+                        }
                     }
                     if flagged > n / 12 { return }   // way too much: carpet pattern or lighting change
 
@@ -174,8 +190,24 @@ final class DebrisDetector {
             }
         }
 
-        if flagged > n / 12 { result.tooNoisy = true }
-        else { result.detections = Array(found.sorted { $0.strength > $1.strength }.prefix(80)) }
+        if flagged > n / 12 {
+            result.tooNoisy = true
+        } else {
+            // lots of "specks" packed together = carpet texture or an object, not loose trash
+            var kept: [Detection] = []
+            let r2 = crowdRadius * crowdRadius
+            let fw = Double(w), fh = Double(h)
+            for (i, d) in found.enumerated() {
+                var neighbors = 0
+                for (j, e) in found.enumerated() where j != i {
+                    let dx = Double(d.center.x - e.center.x) * fw
+                    let dy = Double(d.center.y - e.center.y) * fh
+                    if dx * dx + dy * dy < r2 { neighbors += 1 }
+                }
+                if neighbors > crowdLimit { result.rejectedCrowded += 1 } else { kept.append(d) }
+            }
+            result.detections = Array(kept.sorted { $0.strength > $1.strength }.prefix(80))
+        }
         result.milliseconds = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         return result
     }
