@@ -16,6 +16,12 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
     private let polarity = UISegmentedControl(items: ["Dark only", "Both", "Light only"])
     private var floorFraction: CGFloat = 0.75     // only the bottom part of the screen counts
     private let defaults = UserDefaults.standard
+    private let maskLayer = CAShapeLayer()
+    private let maskButton = UIButton(type: .system)
+    private var maskRect: CGRect?            // area to ignore, normalized to the screen (0-1)
+    private var drawingMask = false
+    private var dragStart = CGPoint.zero
+    private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
 
     private let detector = DebrisDetector()
     private let tracker = SpeckTracker()
@@ -60,18 +66,33 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         ringLayer.shadowOffset = .zero
         overlay.layer.addSublayer(ringLayer)
 
+        maskLayer.strokeColor = UIColor.systemRed.cgColor
+        maskLayer.fillColor = UIColor.systemRed.withAlphaComponent(0.2).cgColor
+        maskLayer.lineWidth = 2
+        maskLayer.lineDashPattern = [6, 4]
+        overlay.layer.addSublayer(maskLayer)
+
+        if let m = defaults.array(forKey: "mask") as? [Double], m.count == 4 {
+            maskRect = CGRect(x: m[0], y: m[1], width: m[2], height: m[3])
+        }
+        pan.isEnabled = false
+        sceneView.addGestureRecognizer(pan)
+
         buildControls()
+        drawMask()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         ringLayer.frame = overlay.bounds
+        maskLayer.frame = overlay.bounds
+        drawMask()
     }
 
     private func buildControls() {
         statusLabel.textColor = .white
         statusLabel.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
-        statusLabel.numberOfLines = 2
+        statusLabel.numberOfLines = 0
         statusLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         statusLabel.layer.cornerRadius = 8
         statusLabel.layer.masksToBounds = true
@@ -112,7 +133,11 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         dimSwitch.onTintColor = neon
         dimSwitch.addTarget(self, action: #selector(dimChanged(_:)), for: .valueChanged)
 
-        let buttons = UIStackView(arrangedSubviews: [torch, UIView(), dimText, dimSwitch])
+        maskButton.tintColor = .systemRed
+        maskButton.addTarget(self, action: #selector(maskTapped), for: .touchUpInside)
+        updateMaskButton()
+
+        let buttons = UIStackView(arrangedSubviews: [torch, maskButton, UIView(), dimText, dimSwitch])
         buttons.spacing = 8
         buttons.alignment = .center
 
@@ -138,6 +163,7 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         NSLayoutConstraint.activate([
             statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
             panel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             panel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             panel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6),
@@ -202,6 +228,60 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         defaults.set(s.isOn ? 1 : 0, forKey: "dim")
     }
 
+    private func updateMaskButton() {
+        let title = drawingMask ? "Drag a box…" : (maskRect == nil ? "Mask vacuum" : "Clear mask")
+        maskButton.setTitle(title, for: .normal)
+    }
+
+    private func drawMask() {
+        let w = view.bounds.width, h = view.bounds.height
+        if let m = maskRect {
+            maskLayer.path = UIBezierPath(rect: CGRect(x: m.minX * w, y: m.minY * h,
+                                                       width: m.width * w, height: m.height * h)).cgPath
+        } else {
+            maskLayer.path = nil
+        }
+    }
+
+    @objc private func maskTapped() {
+        if maskRect != nil {
+            maskRect = nil
+            defaults.removeObject(forKey: "mask")
+            drawMask()
+        } else {
+            drawingMask.toggle()
+            pan.isEnabled = drawingMask
+        }
+        updateMaskButton()
+    }
+
+    @objc private func panned(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: view)
+        let w = view.bounds.width, h = view.bounds.height
+        switch g.state {
+        case .began:
+            dragStart = g.location(in: view)
+            fallthrough
+        case .changed, .ended:
+            let r = CGRect(x: min(dragStart.x, p.x), y: min(dragStart.y, p.y),
+                           width: abs(p.x - dragStart.x), height: abs(p.y - dragStart.y))
+            maskLayer.path = UIBezierPath(rect: r).cgPath
+            if g.state == .ended {
+                drawingMask = false
+                pan.isEnabled = false
+                if r.width > 30 && r.height > 30 {
+                    let m = CGRect(x: r.minX / w, y: r.minY / h, width: r.width / w, height: r.height / h)
+                    maskRect = m
+                    defaults.set([Double(m.minX), Double(m.minY), Double(m.width), Double(m.height)], forKey: "mask")
+                }
+                drawMask()
+                updateMaskButton()
+            }
+        default:
+            break
+        }
+    }
+
     @objc private func toggleTorch() {
         guard let d = AVCaptureDevice.default(for: .video), d.hasTorch else { return }
         do {
@@ -242,7 +322,16 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
         let size = sceneView.bounds.size
         let transform = frame.displayTransform(for: .portrait, viewportSize: size)
         let aspect = CGFloat(CVPixelBufferGetHeight(pb)) / CGFloat(CVPixelBufferGetWidth(pb))
-        let s = settings
+        var s = settings
+        if let m = maskRect {
+            let inv = transform.inverted()
+            let pts = [CGPoint(x: m.minX, y: m.minY), CGPoint(x: m.maxX, y: m.minY),
+                       CGPoint(x: m.minX, y: m.maxY), CGPoint(x: m.maxX, y: m.maxY)].map { $0.applying(inv) }
+            let xs = pts.map { $0.x }, ys = pts.map { $0.y }
+            if let x0 = xs.min(), let x1 = xs.max(), let y0 = ys.min(), let y1 = ys.max() {
+                s.exclude = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+            }
+        }
 
         work.async { [weak self] in
             guard let self = self else { return }
@@ -280,7 +369,7 @@ final class DetectorViewController: UIViewController, ARSessionDelegate {
             frames = 0
             fpsStamp = Date()
         }
-        var text = " specks \(shown)  ·  blobs \(res.blobs) (\(res.rejectedBusy) too busy)  ·  \(fps) fps "
+        var text = " specks \(shown) · blobs \(res.blobs) · busy \(res.rejectedBusy) · crowd \(res.rejectedCrowded) · \(fps)fps "
         if res.tooNoisy { text += "\n too much texture: lower Sensitivity " }
         else if hot { text += "\n phone is hot: slowed down " }
         statusLabel.text = text
