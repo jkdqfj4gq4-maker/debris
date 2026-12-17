@@ -13,6 +13,8 @@ Using it
 - Dark only / Light only: crumbs are usually the opposite brightness of the floor, so picking one halves the false hits.
 - Min size raises the smallest blob counted. Floor area ignores the top of the screen (walls, furniture).
 - The status line shows blobs found and how many were thrown out as 'too busy' (texture, not a lone speck).
+- Mask vacuum: tap it, drag a box over the vacuum head (it ignores that area completely). Tap again to clear.
+- Crowd filter: blobs with lots of neighbors (texture, objects) are dropped; the status line shows 'crowd' count.
 - Settings are remembered between launches.
 - A speck must show up in 4 frames in a row before it gets a ring (kills flicker).
 
